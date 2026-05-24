@@ -1,0 +1,16 @@
+# Build artifacts
+zellij-pro-v*.tar.gz
+zellij-pro-v*.tar.gz.sha256
+zellij-pro/
+
+# Editor
+*.swp
+.idea/
+.vscode/
+*~
+\#*\#
+.\#*
+
+# OS
+.DS_Store
+Thumbs.db

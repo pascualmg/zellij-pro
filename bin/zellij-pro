@@ -1,0 +1,893 @@
+#!/usr/bin/env bash
+# zellij-pro — recetas Zellij para Claude Code y humanos.
+#
+# Envoltorio delgado sobre el CLI nativo de zellij con los casos de uso
+# que aparecen una y otra vez. Cero dependencias nuevas. Solo bash +
+# binario zellij. Opcionalmente: notify-send (para `notify`), jq
+# (para inspección JSON).
+#
+# Uso: zellij-pro <subcomando> [args...]
+#      zellij-pro help
+#      zellij-pro --version
+#
+# Variables de entorno:
+#   ZELLIJ_LAYOUT_DIR   default ~/.config/zellij/layouts
+#   ZELLIJ_LAYOUT_FILE  default $ZELLIJ_LAYOUT_DIR/dev.kdl
+#   ZELLIJ_PRO_DEBUG    si =1 activa set -x
+#   SHELL               usado por `scratch`
+#
+# Licencia: MIT
+
+set -euo pipefail
+[[ "${ZELLIJ_PRO_DEBUG:-0}" == "1" ]] && set -x
+
+readonly VERSION="0.3.1"
+readonly RECORD_DIR="${ZELLIJ_PRO_RECORD_DIR:-/tmp/zellij-pro-records}"
+readonly SHELL_BIN="${SHELL:-/bin/bash}"
+
+LAYOUT_DIR="${ZELLIJ_LAYOUT_DIR:-$HOME/.config/zellij/layouts}"
+LAYOUT_FILE="${ZELLIJ_LAYOUT_FILE:-$LAYOUT_DIR/dev.kdl}"
+
+# Tmp files que se limpian al salir (señales / errores incluidos).
+declare -a _TMPFILES=()
+_cleanup() {
+    local f
+    for f in "${_TMPFILES[@]}"; do
+        [[ -n "$f" && -e "$f" ]] && rm -rf -- "$f"
+    done
+}
+trap _cleanup EXIT INT TERM
+
+_mktemp() {
+    local f
+    f="$(mktemp "$@")"
+    _TMPFILES+=("$f")
+    printf '%s' "$f"
+}
+
+# ─── helpers ─────────────────────────────────────────────────────────────────
+
+die() { printf 'zellij-pro: %s\n' "$*" >&2; exit 1; }
+log() { printf 'zellij-pro: %s\n' "$*" >&2; }
+
+need_zellij() {
+    command -v zellij >/dev/null 2>&1 || die "zellij no está en PATH"
+}
+
+current_session() {
+    if [[ -n "${ZELLIJ_SESSION_NAME:-}" ]]; then
+        printf '%s' "$ZELLIJ_SESSION_NAME"
+        return
+    fi
+    local s
+    s="$(zellij list-sessions -s 2>/dev/null | head -1 || true)"
+    [[ -n "$s" ]] || die "No hay sesión zellij activa"
+    printf '%s' "$s"
+}
+
+ensure_inside_session() {
+    [[ -n "${ZELLIJ_SESSION_NAME:-}" ]] \
+        || die "Este subcomando requiere ejecutarse DENTRO de una sesión zellij"
+}
+
+# Resuelve un pane: acepta terminal_N / plugin_N / nombre de título.
+# Devuelve el pane id por stdout.
+resolve_pane() {
+    local query="$1"
+    if [[ "$query" =~ ^(terminal|plugin)_[0-9]+$ ]]; then
+        printf '%s' "$query"
+        return
+    fi
+    local match
+    match="$(zellij action list-panes 2>/dev/null \
+        | awk -v q="$query" '
+            NR==1 { next }
+            BEGIN { IGNORECASE=1 }
+            {
+                id=$1
+                title=""
+                for (i=3; i<=NF; i++) {
+                    title = (title == "") ? $i : title " " $i
+                }
+                if (tolower(title) ~ tolower(q)) {
+                    print id
+                    exit
+                }
+            }
+        ')"
+    [[ -n "$match" ]] || die "No se encontró ningún pane con título conteniendo '$query'"
+    printf '%s' "$match"
+}
+
+# Detecta si notify-send está disponible
+has_notify_send() {
+    command -v notify-send >/dev/null 2>&1
+}
+
+# Notificación: usa notify-send si existe, si no print a stderr.
+notify() {
+    local title="$1" body="${2:-}"
+    if has_notify_send; then
+        notify-send -a zellij-pro -- "$title" "$body" 2>/dev/null || true
+    fi
+    log "[notify] $title — $body"
+}
+
+# Convierte salida tabular de zellij action list-X a JSON con awk.
+# Espera header en la primera línea (separado por whitespace doble).
+table_to_json() {
+    awk '
+        BEGIN { print "["; first=1 }
+        NR==1 {
+            n = split($0, headers, /  +/)
+            next
+        }
+        {
+            if (!first) printf ",\n"
+            first=0
+            # split por dos o más espacios para respetar títulos con espacios
+            n2 = split($0, cells, /  +/)
+            printf "  {"
+            for (i=1; i<=n; i++) {
+                key = headers[i]
+                gsub(/[[:space:]]+$/, "", key)
+                gsub(/^[[:space:]]+/, "", key)
+                val = (i <= n2) ? cells[i] : ""
+                gsub(/[[:space:]]+$/, "", val)
+                gsub(/^[[:space:]]+/, "", val)
+                # escape básico de comillas
+                gsub(/\\/, "\\\\", val)
+                gsub(/"/, "\\\"", val)
+                if (i>1) printf ", "
+                printf "\"%s\": \"%s\"", tolower(key), val
+            }
+            printf "}"
+        }
+        END { print "\n]" }
+    '
+}
+
+# ─── subcomandos ─────────────────────────────────────────────────────────────
+
+cmd_help() {
+    cat <<EOF
+zellij-pro v${VERSION} — recetas Zellij para Claude y humanos
+
+USO
+    zellij-pro <subcomando> [args...]
+
+EJECUCIÓN DE COMANDOS
+    run-blocking <cmd>...       Flotante, autoclose si exit 0,
+                                detecta file:line en stderr al fallar.
+    floating <cmd>...           Flotante simple.
+    pinned <cmd>...             Flotante pinned (sobrevive Ctrl+p w).
+    scratchpad <cmd>...         Flotante pinned 50%×50% centrado.
+    in-place <cmd>...           Suspende pane actual, ejecuta, vuelve.
+
+EDITOR / SHELL
+    edit-here <file>[:LINE]     Editor flotante en línea exacta.
+    scratch                     Shell flotante (sin comando), pinned.
+    tail-file <path>            tail -f en flotante.
+
+TABS
+    tab-for <name> [opts]       Focusea tab si existe, crea si no.
+        --cmd "<cmd>"             Comando inicial.
+        --cwd <dir>               Working dir.
+        --layout <name>           Layout.
+
+PANES — COMUNICACIÓN Y CONTROL
+    send-to <pane> <cmd>...     Envía cmd al pane (id o título).
+    broadcast <cmd>...          Envía cmd a TODOS los panes de la
+                                tab actual (toggle-active-sync).
+    zoom [<pane>]               toggle-fullscreen del pane (o activo).
+    kill-pane <pane>            Cierra el pane (id o título).
+
+NOTIFICACIONES (la novedad de v0.3)
+    notify <pane> [opts]        Notifica cuando el pane termine o
+                                aparezca un patrón. Usa libnotify si
+                                hay, si no imprime a stderr.
+        --on-exit                 Notifica cuando termine el proceso
+                                  del pane (default).
+        --on-output <REGEX>       Notifica cuando aparezca REGEX en
+                                  el stream.
+        --title <STR>             Título de la notificación.
+        --body <STR>              Cuerpo.
+        --timeout <SEC>           Aborta el watcher en SEC segundos.
+
+GRABACIÓN
+    record <pane> <file> [opts] Vuelca subscribe a fichero en background.
+        --json                    Formato JSON (default raw).
+        --ansi                    Preserva ANSI styling.
+    record stop <file>          Detiene la grabación de <file>.
+    record list                 Lista grabaciones activas (PID, pane, file).
+
+SNAPSHOT / SHARE / LAYOUTS
+    snapshot [path]             dump-layout → path (default dev.kdl).
+    save-layout <name>          Atajo: snapshot a ~/.config/zellij/
+                                layouts/<name>.kdl.
+    load-layout <name>          override-layout para tab activa.
+    share [--readonly]          zellij web + token; imprime URL.
+
+INSPECCIÓN
+    stream <pane>               subscribe formato JSON a stdout.
+    list-panes [--json]         Lista paneles con IDs y títulos.
+    list-tabs [--json]          Lista tabs.
+    sessions                    Lista sesiones (vivas y EXITED).
+    grep-panes <pattern>        Busca patrón en viewport de TODOS los
+                                panes.
+
+PLUGINS BUILT-IN
+    plugin <alias> [-f]         filepicker | strider | session-manager
+                                configuration | plugin-manager | about
+                                tab-bar | status-bar | compact-bar
+                                welcome-screen
+
+RESET
+    reset-to-layout <name>      kill + delete sesión y arranca con layout.
+                                Desde FUERA de zellij.
+
+META
+    --version, -v               Versión actual ($VERSION)
+    help, --help, -h            Esta ayuda
+    completion <shell>          Completions (bash|fish|zsh)
+    self-test                   Tests internos (sintaxis + funciones puras)
+
+VARIABLES DE ENTORNO
+    ZELLIJ_LAYOUT_DIR    Default: ~/.config/zellij/layouts
+    ZELLIJ_LAYOUT_FILE   Default: \$ZELLIJ_LAYOUT_DIR/dev.kdl
+    ZELLIJ_PRO_DEBUG     Si =1 activa set -x (debug verbose)
+    SHELL                Usado por 'scratch' (default: /bin/bash)
+
+EJEMPLOS
+    zellij-pro run-blocking make build
+    zellij-pro edit-here src/main.rs:42
+    zellij-pro tab-for logs --cmd "journalctl -f -u nginx"
+    zellij-pro notify "build" --on-output "BUILD OK" --title "✓ build"
+    zellij-pro notify terminal_5 --on-exit --body "Tests acabados"
+    zellij-pro broadcast "git pull"
+    zellij-pro record terminal_3 /tmp/build.log --ansi &
+    zellij-pro save-layout prod
+    zellij-pro list-panes --json | jq '.[] | .pane_id'
+EOF
+}
+
+cmd_version() {
+    printf 'zellij-pro %s\n' "$VERSION"
+}
+
+# ─── ejecución ────────────────────────────────────────────────────────────────
+
+cmd_run_blocking() {
+    [[ $# -ge 1 ]] || die "uso: run-blocking <cmd>..."
+    ensure_inside_session
+
+    local marker
+    marker="$(_mktemp /tmp/zellij-pro-err-XXXXXX.log)"
+    local wrap
+    wrap="bash -c '
+        set -o pipefail
+        ( $* ) 2> >(tee \"$marker\" >&2)
+        ec=\$?
+        if [ \$ec -ne 0 ]; then
+            echo
+            echo \"────────────── zellij-pro: comando falló (exit \$ec) ──────────────\"
+            grep -oE \"[^[:space:]]+:[0-9]+(:[0-9]+)?\" \"$marker\" 2>/dev/null \
+                | head -3 \
+                | while read m; do
+                    echo \"  abrir: zellij-pro edit-here \$m\"
+                done
+            echo \"  presiona Enter para cerrar...\"
+            read
+        fi
+        rm -f \"$marker\"
+        exit \$ec
+    '"
+    zellij run -f --width "85%" --height "75%" --pinned \
+        -- bash -c "$wrap"
+}
+
+cmd_floating()    { [[ $# -ge 1 ]] || die "uso: floating <cmd>..."; ensure_inside_session; zellij run -f -- bash -c "$*"; }
+cmd_pinned()      { [[ $# -ge 1 ]] || die "uso: pinned <cmd>..."; ensure_inside_session; zellij run -f --pinned -- bash -c "$*"; }
+cmd_scratchpad()  { [[ $# -ge 1 ]] || die "uso: scratchpad <cmd>..."; ensure_inside_session; zellij run -f --pinned --x "25%" --y "25%" --width "50%" --height "50%" -- bash -c "$*"; }
+cmd_in_place()    { [[ $# -ge 1 ]] || die "uso: in-place <cmd>..."; ensure_inside_session; zellij run -i -- bash -c "$*"; }
+
+# ─── editor / shell ──────────────────────────────────────────────────────────
+
+cmd_edit_here() {
+    [[ $# -eq 1 ]] || die "uso: edit-here <file>[:LINE]"
+    ensure_inside_session
+    local arg="$1" file line
+    if [[ "$arg" == *:* ]]; then
+        file="${arg%%:*}"
+        line="${arg#*:}"
+        line="${line%%:*}"
+        zellij edit -f --line-number "$line" --width "90%" --height "90%" "$file"
+    else
+        zellij edit -f --width "90%" --height "90%" "$arg"
+    fi
+}
+
+cmd_scratch() {
+    ensure_inside_session
+    zellij run -f --pinned --x "20%" --y "20%" --width "60%" --height "60%" \
+        --name "scratch" -- "$SHELL_BIN"
+}
+
+cmd_tail_file() {
+    [[ $# -eq 1 ]] || die "uso: tail-file <path>"
+    ensure_inside_session
+    [[ -f "$1" ]] || die "fichero no encontrado: $1"
+    zellij run -f --pinned --name "tail $(basename "$1")" \
+        --width "80%" --height "60%" -- tail -f "$1"
+}
+
+# ─── tabs ─────────────────────────────────────────────────────────────────────
+
+cmd_tab_for() {
+    [[ $# -ge 1 ]] || die "uso: tab-for <name> [--cmd \"<cmd>\"] [--cwd <dir>] [--layout <name>]"
+    ensure_inside_session
+
+    local name="$1"; shift
+    local cmd="" cwd="" layout=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cmd) cmd="$2"; shift 2 ;;
+            --cwd) cwd="$2"; shift 2 ;;
+            --layout) layout="$2"; shift 2 ;;
+            *)
+                if [[ -z "$cmd" ]]; then cmd="$*"; break
+                else die "argumento desconocido: $1"; fi
+                ;;
+        esac
+    done
+
+    local existing
+    existing="$(zellij action query-tab-names 2>/dev/null || true)"
+    if printf '%s\n' "$existing" | grep -qxF "$name"; then
+        log "tab '$name' existe → focuseando"
+        zellij action go-to-tab-name "$name"
+        return
+    fi
+
+    log "tab '$name' no existe → creando"
+    local newtab_args=(new-tab --name "$name")
+    [[ -n "$layout" ]] && newtab_args+=(--layout "$layout")
+    [[ -n "$cwd" ]] && newtab_args+=(--cwd "$cwd")
+    zellij action "${newtab_args[@]}"
+
+    if [[ -n "$cmd" ]]; then
+        sleep 0.3
+        zellij action write-chars "$cmd"
+        zellij action write 13
+    fi
+}
+
+# ─── comunicación entre panes ────────────────────────────────────────────────
+
+cmd_send_to() {
+    [[ $# -ge 2 ]] || die "uso: send-to <pane> <cmd>..."
+    ensure_inside_session
+    local query="$1"; shift
+    local pane
+    pane="$(resolve_pane "$query")"
+    log "→ pane $pane"
+    zellij action focus-pane-id "$pane"
+    sleep 0.1
+    zellij action write-chars "$*"
+    zellij action write 13
+}
+
+cmd_broadcast() {
+    [[ $# -ge 1 ]] || die "uso: broadcast <cmd>..."
+    ensure_inside_session
+    log "Activando sync-tab, mandando comando, desactivando..."
+    zellij action toggle-active-sync-tab
+    sleep 0.1
+    zellij action write-chars "$*"
+    zellij action write 13
+    sleep 0.1
+    zellij action toggle-active-sync-tab
+}
+
+cmd_zoom() {
+    ensure_inside_session
+    if [[ $# -eq 1 ]]; then
+        local pane
+        pane="$(resolve_pane "$1")"
+        zellij action focus-pane-id "$pane"
+        sleep 0.1
+    fi
+    zellij action toggle-fullscreen
+}
+
+cmd_kill_pane() {
+    [[ $# -eq 1 ]] || die "uso: kill-pane <pane>"
+    ensure_inside_session
+    local pane
+    pane="$(resolve_pane "$1")"
+    log "Cerrando pane $pane"
+    zellij action focus-pane-id "$pane"
+    sleep 0.1
+    zellij action close-pane
+}
+
+# ─── notify (★ v0.3 ★) ───────────────────────────────────────────────────────
+
+cmd_notify() {
+    [[ $# -ge 1 ]] || die "uso: notify <pane> [--on-exit|--on-output REGEX] [--title T] [--body B] [--timeout SEC]"
+    ensure_inside_session
+
+    local query="$1"; shift
+    local mode="on-exit"
+    local pattern=""
+    local title=""
+    local body=""
+    local timeout=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --on-exit)      mode="on-exit"; shift ;;
+            --on-output)    mode="on-output"; pattern="$2"; shift 2 ;;
+            --title)        title="$2"; shift 2 ;;
+            --body)         body="$2"; shift 2 ;;
+            --timeout)      timeout="$2"; shift 2 ;;
+            *) die "opción desconocida: $1" ;;
+        esac
+    done
+
+    local pane
+    pane="$(resolve_pane "$query")"
+
+    [[ -z "$title" ]] && title="zellij-pro: $pane"
+
+    case "$mode" in
+        on-output)
+            [[ -n "$pattern" ]] || die "--on-output requiere REGEX"
+            log "Watching $pane para regex /$pattern/..."
+            (
+                # subscribe en background, lee con regex matching
+                {
+                    if [[ "$timeout" -gt 0 ]]; then
+                        timeout "$timeout" zellij subscribe --pane-id "$pane" 2>/dev/null
+                    else
+                        zellij subscribe --pane-id "$pane" 2>/dev/null
+                    fi
+                } | while IFS= read -r line; do
+                    if [[ "$line" =~ $pattern ]]; then
+                        local matched="${body:-$line}"
+                        notify "$title" "$matched"
+                        exit 0
+                    fi
+                done
+            ) &
+            log "PID watcher: $!"
+            ;;
+        on-exit)
+            log "Watching $pane para exit del proceso..."
+            # Estrategia: subscribe se cierra cuando el pane muere (proceso exit).
+            (
+                if [[ "$timeout" -gt 0 ]]; then
+                    timeout "$timeout" zellij subscribe --pane-id "$pane" >/dev/null 2>&1 || true
+                else
+                    zellij subscribe --pane-id "$pane" >/dev/null 2>&1 || true
+                fi
+                notify "$title" "${body:-Pane $pane terminó}"
+            ) &
+            log "PID watcher: $!"
+            ;;
+    esac
+}
+
+# ─── record ───────────────────────────────────────────────────────────────────
+
+# Devuelve el path del pidfile asociado a un fichero de grabación.
+_record_pidfile() {
+    local outfile="$1"
+    # Normaliza ruta absoluta y genera hash corto para el sidecar
+    local abs
+    abs="$(readlink -f -- "$outfile" 2>/dev/null || printf '%s' "$outfile")"
+    local hash
+    hash="$(printf '%s' "$abs" | sha1sum | cut -c1-12)"
+    printf '%s/%s.pid' "$RECORD_DIR" "$hash"
+}
+
+cmd_record() {
+    [[ $# -ge 1 ]] || die "uso: record <pane> <file> [--json] [--ansi]
+       record stop <file>     detiene la grabación
+       record list            lista grabaciones activas"
+    ensure_inside_session
+
+    # Sub-subcomandos: stop, list
+    case "$1" in
+        stop) shift; cmd_record_stop "$@"; return ;;
+        list) shift; cmd_record_list "$@"; return ;;
+    esac
+
+    [[ $# -ge 2 ]] || die "uso: record <pane> <file> [--json] [--ansi]"
+    local query="$1" outfile="$2"; shift 2
+    local fmt="raw" ansi_flag=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) fmt="json"; shift ;;
+            --ansi) ansi_flag="--ansi"; shift ;;
+            *) die "opción desconocida: $1" ;;
+        esac
+    done
+    local pane
+    pane="$(resolve_pane "$query")"
+    mkdir -p "$RECORD_DIR"
+    log "Grabando $pane → $outfile (fmt=$fmt)"
+    # shellcheck disable=SC2086
+    nohup zellij subscribe --pane-id "$pane" --format "$fmt" $ansi_flag \
+        >"$outfile" 2>/dev/null &
+    local pid=$!
+    local pidfile
+    pidfile="$(_record_pidfile "$outfile")"
+    {
+        printf 'pid=%s\n' "$pid"
+        printf 'pane=%s\n' "$pane"
+        printf 'file=%s\n' "$outfile"
+        printf 'format=%s\n' "$fmt"
+        printf 'started=%s\n' "$(date -Iseconds)"
+    } > "$pidfile"
+    log "PID: $pid (pidfile: $pidfile)"
+    printf '%s\n' "$pid"
+}
+
+cmd_record_stop() {
+    [[ $# -eq 1 ]] || die "uso: record stop <file>"
+    local outfile="$1"
+    local pidfile
+    pidfile="$(_record_pidfile "$outfile")"
+    [[ -f "$pidfile" ]] || die "no hay grabación activa para $outfile (no encuentro $pidfile)"
+    local pid
+    pid="$(awk -F= '/^pid=/{print $2}' "$pidfile")"
+    [[ -n "$pid" ]] || die "pidfile corrupto: $pidfile"
+    if kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null && log "detenida grabación PID $pid → $outfile"
+    else
+        log "PID $pid ya no estaba vivo (limpio pidfile)"
+    fi
+    rm -f "$pidfile"
+}
+
+cmd_record_list() {
+    [[ -d "$RECORD_DIR" ]] || { log "sin grabaciones activas"; return 0; }
+    local found=0
+    local f
+    for f in "$RECORD_DIR"/*.pid; do
+        [[ -f "$f" ]] || continue
+        local pid pane file started
+        pid="$(awk -F= '/^pid=/{print $2}' "$f")"
+        pane="$(awk -F= '/^pane=/{print $2}' "$f")"
+        file="$(awk -F= '/^file=/{print $2}' "$f")"
+        started="$(awk -F= '/^started=/{print $2}' "$f")"
+        local alive="dead"
+        kill -0 "$pid" 2>/dev/null && alive="alive"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$pid" "$alive" "$pane" "$started" "$file"
+        found=$((found+1))
+        # Limpieza pasiva de pidfiles huérfanos
+        [[ "$alive" == "dead" ]] && rm -f "$f"
+    done
+    [[ "$found" -eq 0 ]] && log "sin grabaciones activas"
+}
+
+# ─── snapshot / layouts ──────────────────────────────────────────────────────
+
+cmd_snapshot() {
+    local out="${1:-$LAYOUT_FILE}"
+    need_zellij
+    local s; s="$(current_session)"
+    mkdir -p "$(dirname "$out")"
+    zellij --session "$s" action dump-layout > "$out"
+    local n; n="$(grep -c '^    tab ' "$out" || echo 0)"
+    log "Snapshot guardado en $out ($n tabs, $(wc -c <"$out") bytes)"
+}
+
+cmd_save_layout() {
+    [[ $# -eq 1 ]] || die "uso: save-layout <name>"
+    cmd_snapshot "$LAYOUT_DIR/$1.kdl"
+}
+
+cmd_load_layout() {
+    [[ $# -eq 1 ]] || die "uso: load-layout <name>"
+    ensure_inside_session
+    local f="$LAYOUT_DIR/$1.kdl"
+    [[ -f "$f" ]] || die "no existe layout: $f"
+    zellij action override-layout "$f"
+}
+
+cmd_share() {
+    local readonly_flag=""
+    [[ "${1:-}" == "--readonly" ]] && readonly_flag="readonly"
+    need_zellij
+
+    if ! zellij web --status >/dev/null 2>&1; then
+        log "Arrancando zellij web (daemon)..."
+        zellij web --daemonize
+        sleep 1
+    fi
+
+    local token_name
+    token_name="zellij-pro-$(date +%s)"
+    local out
+    if [[ "$readonly_flag" == "readonly" ]]; then
+        out="$(zellij web --create-read-only-token --token-name "$token_name" 2>&1)"
+    else
+        out="$(zellij web --create-token --token-name "$token_name" 2>&1)"
+    fi
+
+    local port
+    port="$(zellij setup --dump-config 2>/dev/null | awk '/web_server_port/{print $2; exit}')"
+    port="${port:-8082}"
+
+    printf 'URL: http://%s:%s\n' "$(hostname)" "$port"
+    printf 'Token name: %s\n' "$token_name"
+    printf 'Token:\n%s\n' "$out"
+    [[ "$readonly_flag" == "readonly" ]] && printf '(read-only)\n'
+}
+
+# ─── inspección ───────────────────────────────────────────────────────────────
+
+cmd_stream() {
+    [[ $# -eq 1 ]] || die "uso: stream <pane>"
+    ensure_inside_session
+    local pane
+    pane="$(resolve_pane "$1")"
+    zellij subscribe --pane-id "$pane" --format json
+}
+
+cmd_list_panes() {
+    need_zellij
+    local s; s="$(current_session)"
+    if [[ "${1:-}" == "--json" ]]; then
+        zellij --session "$s" action list-panes | table_to_json
+    else
+        zellij --session "$s" action list-panes
+    fi
+}
+
+cmd_list_tabs() {
+    need_zellij
+    local s; s="$(current_session)"
+    if [[ "${1:-}" == "--json" ]]; then
+        zellij --session "$s" action list-tabs | table_to_json
+    else
+        zellij --session "$s" action list-tabs
+    fi
+}
+
+cmd_sessions() {
+    need_zellij
+    zellij list-sessions
+}
+
+cmd_grep_panes() {
+    [[ $# -ge 1 ]] || die "uso: grep-panes <pattern>"
+    ensure_inside_session
+    local pattern="$*"
+    local tmpdir
+    tmpdir="$(_mktemp -d)"
+    local panes
+    panes="$(zellij action list-panes | awk 'NR>1 {print $1}')"
+    local found=0
+    while IFS= read -r pane; do
+        [[ -z "$pane" ]] && continue
+        local f="$tmpdir/$pane.txt"
+        zellij action focus-pane-id "$pane" 2>/dev/null
+        sleep 0.05
+        zellij action dump-screen "$f" 2>/dev/null || continue
+        if grep -qE "$pattern" "$f" 2>/dev/null; then
+            printf '═══ %s ═══\n' "$pane"
+            grep -nE --color=always "$pattern" "$f" 2>/dev/null | head -5
+            found=$((found+1))
+        fi
+    done <<< "$panes"
+    [[ "$found" -eq 0 ]] && log "Sin matches"
+}
+
+# ─── plugin ───────────────────────────────────────────────────────────────────
+
+cmd_plugin() {
+    [[ $# -ge 1 ]] || die "uso: plugin <alias> [-f|--floating]"
+    ensure_inside_session
+    local alias="$1"; shift || true
+    local floating_flag=""
+    for arg in "$@"; do
+        [[ "$arg" == "--floating" || "$arg" == "-f" ]] && floating_flag="--floating"
+    done
+    # shellcheck disable=SC2086
+    zellij action launch-or-focus-plugin $floating_flag --move-to-focused-tab "$alias"
+}
+
+# ─── reset ────────────────────────────────────────────────────────────────────
+
+cmd_reset_to_layout() {
+    [[ $# -eq 1 ]] || die "uso: reset-to-layout <layout-name>"
+    need_zellij
+    local layout="$1"
+    local s
+    s="$(current_session)"
+    if [[ -n "${ZELLIJ_SESSION_NAME:-}" ]]; then
+        die "Ejecuta desde FUERA de zellij (vas a matar la sesión actual)"
+    fi
+    log "Matando sesión '$s'..."
+    zellij kill-session "$s" 2>/dev/null || true
+    sleep 0.5
+    log "Borrando metadata de '$s'..."
+    zellij delete-session "$s" 2>/dev/null || true
+    log "Arrancando 'main' con layout '$layout'..."
+    zellij --session main --layout "$layout"
+}
+
+# ─── completion ───────────────────────────────────────────────────────────────
+
+cmd_completion() {
+    [[ $# -eq 1 ]] || die "uso: completion <bash|fish|zsh>"
+    case "$1" in
+        bash)
+            cat <<'BASH'
+_zellij_pro() {
+    local cur prev cmds
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    cmds="run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test --version -v"
+    if [[ "$COMP_CWORD" -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return
+    fi
+    case "$prev" in
+        plugin) COMPREPLY=( $(compgen -W "about compact-bar configuration filepicker plugin-manager session-manager status-bar strider tab-bar welcome-screen" -- "$cur") ) ;;
+        completion) COMPREPLY=( $(compgen -W "bash fish zsh" -- "$cur") ) ;;
+        edit-here|tail-file|record) COMPREPLY=( $(compgen -f -- "$cur") ) ;;
+    esac
+}
+complete -F _zellij_pro zellij-pro
+BASH
+            ;;
+        fish)
+            cat <<'FISH'
+complete -c zellij-pro -f
+set -l cmds run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test
+complete -c zellij-pro -n "not __fish_seen_subcommand_from $cmds" -a "$cmds"
+complete -c zellij-pro -n "__fish_seen_subcommand_from plugin" -a "about compact-bar configuration filepicker plugin-manager session-manager status-bar strider tab-bar welcome-screen"
+complete -c zellij-pro -n "__fish_seen_subcommand_from completion" -a "bash fish zsh"
+complete -c zellij-pro -n "__fish_seen_subcommand_from edit-here tail-file record" -F
+FISH
+            ;;
+        zsh)
+            cat <<'ZSH'
+#compdef zellij-pro
+_zellij_pro() {
+    local -a cmds plugins
+    cmds=(run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test)
+    plugins=(about compact-bar configuration filepicker plugin-manager session-manager status-bar strider tab-bar welcome-screen)
+    if (( CURRENT == 2 )); then
+        _describe 'subcomando' cmds
+        return
+    fi
+    case "${words[2]}" in
+        plugin) _describe 'plugin' plugins ;;
+        completion) compadd bash fish zsh ;;
+        edit-here|tail-file|record) _files ;;
+    esac
+}
+_zellij_pro "$@"
+ZSH
+            ;;
+        *) die "shell desconocido: $1 (bash|fish|zsh)" ;;
+    esac
+}
+
+# ─── self-test ────────────────────────────────────────────────────────────────
+
+cmd_self_test() {
+    local failed=0
+    _pass() { printf '  ✓ %s\n' "$1"; }
+    _fail() { printf '  ✗ %s\n' "$1" >&2; failed=$((failed+1)); }
+
+    printf 'zellij-pro self-test (v%s)\n' "$VERSION"
+    printf '─────────────────────────────\n'
+
+    # 1. Sintaxis del script
+    if bash -n "$0" 2>/dev/null; then
+        _pass "sintaxis bash OK"
+    else
+        _fail "sintaxis bash KO"
+    fi
+
+    # 2. resolve_pane con id directo
+    local r
+    r="$(resolve_pane "terminal_42" 2>/dev/null || true)"
+    [[ "$r" == "terminal_42" ]] && _pass "resolve_pane terminal_42 → terminal_42" || _fail "resolve_pane id directo"
+
+    r="$(resolve_pane "plugin_7" 2>/dev/null || true)"
+    [[ "$r" == "plugin_7" ]] && _pass "resolve_pane plugin_7 → plugin_7" || _fail "resolve_pane plugin id"
+
+    # 3. table_to_json con tabla sintética
+    local out
+    out="$(printf 'PANE_ID  TYPE  TITLE\nterminal_1  terminal  hola mundo\nplugin_2  plugin  filepicker\n' | table_to_json)"
+    if printf '%s' "$out" | grep -q '"pane_id": "terminal_1"' \
+       && printf '%s' "$out" | grep -q '"title": "hola mundo"'; then
+        _pass "table_to_json parsea cabecera y filas"
+    else
+        _fail "table_to_json"
+    fi
+
+    # 4. Parseo de file:line en edit-here
+    local arg="src/main.rs:42:8"
+    local file="${arg%%:*}"
+    local line="${arg#*:}"
+    line="${line%%:*}"
+    [[ "$file" == "src/main.rs" && "$line" == "42" ]] \
+        && _pass "parseo file:line:col" || _fail "parseo file:line:col"
+
+    # 5. notify-send detection (informativo, no falla)
+    if has_notify_send; then
+        _pass "notify-send disponible"
+    else
+        printf '  ⚠ notify-send NO disponible (notify caerá a stderr)\n'
+    fi
+
+    # 6. zellij binario
+    if command -v zellij >/dev/null 2>&1; then
+        _pass "zellij en PATH ($(zellij --version 2>/dev/null))"
+    else
+        _fail "zellij no encontrado"
+    fi
+
+    printf '─────────────────────────────\n'
+    if [[ "$failed" -eq 0 ]]; then
+        printf '✓ todos los tests pasaron\n'
+        return 0
+    else
+        printf '✗ %d test(s) fallaron\n' "$failed" >&2
+        return 1
+    fi
+}
+
+# ─── dispatch ────────────────────────────────────────────────────────────────
+
+main() {
+    [[ $# -ge 1 ]] || { cmd_help; exit 0; }
+    need_zellij
+
+    local sub="$1"; shift
+    case "$sub" in
+        help|-h|--help)        cmd_help "$@" ;;
+        --version|-v|version)  cmd_version ;;
+        run-blocking)          cmd_run_blocking "$@" ;;
+        floating)              cmd_floating "$@" ;;
+        pinned)                cmd_pinned "$@" ;;
+        scratchpad)            cmd_scratchpad "$@" ;;
+        scratch)               cmd_scratch "$@" ;;
+        in-place)              cmd_in_place "$@" ;;
+        edit-here)             cmd_edit_here "$@" ;;
+        tail-file)             cmd_tail_file "$@" ;;
+        tab-for)               cmd_tab_for "$@" ;;
+        send-to)               cmd_send_to "$@" ;;
+        broadcast)             cmd_broadcast "$@" ;;
+        zoom)                  cmd_zoom "$@" ;;
+        kill-pane)             cmd_kill_pane "$@" ;;
+        notify)                cmd_notify "$@" ;;
+        record)                cmd_record "$@" ;;
+        snapshot)              cmd_snapshot "$@" ;;
+        save-layout)           cmd_save_layout "$@" ;;
+        load-layout)           cmd_load_layout "$@" ;;
+        share)                 cmd_share "$@" ;;
+        stream)                cmd_stream "$@" ;;
+        list-panes)            cmd_list_panes "$@" ;;
+        list-tabs)             cmd_list_tabs "$@" ;;
+        sessions)              cmd_sessions "$@" ;;
+        grep-panes)            cmd_grep_panes "$@" ;;
+        plugin)                cmd_plugin "$@" ;;
+        reset-to-layout)       cmd_reset_to_layout "$@" ;;
+        completion)            cmd_completion "$@" ;;
+        self-test)             cmd_self_test "$@" ;;
+        *) die "subcomando desconocido: $sub (usa 'help')" ;;
+    esac
+}
+
+main "$@"

@@ -1,8 +1,8 @@
 ---
 name: zellij-pro
-description: Recetas Zellij para Claude Code y humanos. Envuelve el CLI nativo (run, edit, action, pipe, subscribe, web) con casos listos. Notifica cuando un build termine (notify), broadcast a todos los panes, zoom, kill-pane, record stream a fichero, save/load-layout. Cero dependencias (notify-send y jq opcionales). Usar cuando el usuario diga "lanza X en flotante", "abre Y en línea Z", "compila esto y avísame", "manda X al pane Y", "notifícame cuando termine", "broadcast a todos los panes", o cualquier automatización en zellij.
+description: Recetas Zellij para Claude Code y humanos. Envuelve el CLI nativo con casos listos. notify (libnotify async), broadcast (toggle-sync auto), zoom, kill-pane, record (subscribe a fichero), save/load-layout, --json. ★ screencast (v0.4): abre pane flotante con asciinema dentro y genera GIF con agg automático al exit, demos listas para embebir en posts o READMEs. Cero deps obligatorias (notify-send, jq, asciinema, agg opcionales). Usar cuando el usuario diga "lanza X en flotante", "abre Y en línea Z", "compila esto y avísame", "manda X al pane Y", "notifícame cuando termine", "broadcast a todos los panes", "graba ese pane", "grábame esta demo", "screencast", "haz un GIF de esto", o cualquier automatización en zellij.
 category: terminal
-version: 0.3.0
+version: 0.4.0
 ---
 
 # /zellij-pro — recetas Zellij para Claude y humanos
@@ -109,11 +109,18 @@ zellij-pro --version
 
 Opciones: `--on-exit` (default), `--on-output REGEX`, `--title STR`, `--body STR`, `--timeout SEC`.
 
-### Grabación
+### Grabación / screencast
 
 | Subcomando | Qué hace |
 |---|---|
-| `record <pane> <file> [--json] [--ansi]` | Vuelca `subscribe` a fichero en background, imprime PID |
+| `record <pane> <file> [--json] [--ansi]` | Vuelca `subscribe` a fichero en background, imprime PID, pidfile en `$RECORD_DIR` |
+| `record stop <file>` | Detiene la grabación leyendo pidfile |
+| `record list` | Lista grabaciones activas, limpia huérfanas |
+| **`screencast <name>` ★ v0.4** | Abre pane flotante 90%×85% pinned con `asciinema rec` dentro. Al hacer `exit` en el pane, genera GIF con `agg` automáticamente. Default theme `monokai`, font-size `10` |
+| `screencast list` | Lista screencasts en `$SCREENCAST_DIR` (default `~/screencasts/`) |
+
+`record` = stream raw bajo nivel a fichero (para análisis).
+`screencast` = grabación visual estilo demo, embebible en posts.
 
 ### Snapshot / layouts / share
 

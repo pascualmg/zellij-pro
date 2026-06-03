@@ -21,8 +21,9 @@
 set -euo pipefail
 [[ "${ZELLIJ_PRO_DEBUG:-0}" == "1" ]] && set -x
 
-readonly VERSION="0.3.1"
+readonly VERSION="0.4.0"
 readonly RECORD_DIR="${ZELLIJ_PRO_RECORD_DIR:-/tmp/zellij-pro-records}"
+readonly SCREENCAST_DIR="${ZELLIJ_PRO_SCREENCAST_DIR:-$HOME/screencasts}"
 readonly SHELL_BIN="${SHELL:-/bin/bash}"
 
 LAYOUT_DIR="${ZELLIJ_LAYOUT_DIR:-$HOME/.config/zellij/layouts}"
@@ -200,6 +201,15 @@ GRABACIÓN
         --ansi                    Preserva ANSI styling.
     record stop <file>          Detiene la grabación de <file>.
     record list                 Lista grabaciones activas (PID, pane, file).
+
+SCREENCAST (★ novedad v0.4 — graba un pane con asciinema)
+    screencast <name> [opts]    Abre pane flotante grabando con asciinema.
+                                Al hacer exit dentro del pane, cierra cast
+                                y genera GIF con agg automáticamente.
+        --theme T                 monokai (default) | dracula | nord | gruvbox-dark
+        --font-size N             default 10
+        --no-gif                  no convertir a GIF al terminar
+    screencast list             Lista screencasts en ~/screencasts.
 
 SNAPSHOT / SHARE / LAYOUTS
     snapshot [path]             dump-layout → path (default dev.kdl).
@@ -574,6 +584,104 @@ cmd_record_list() {
 }
 
 # ─── snapshot / layouts ──────────────────────────────────────────────────────
+# ─── screencast (★ v0.4) ─────────────────────────────────────────────────────
+
+_screencast_pidfile() { printf '%s/%s.pid'  "$SCREENCAST_DIR" "$1"; }
+_screencast_cast()    { printf '%s/%s.cast' "$SCREENCAST_DIR" "$1"; }
+_screencast_gif()     { printf '%s/%s.gif'  "$SCREENCAST_DIR" "$1"; }
+
+cmd_screencast() {
+    [[ $# -ge 1 ]] || die "uso: screencast <name> [--theme T] [--font-size N] [--no-gif]
+       screencast stop <name>     limpia el pidfile (entra al pane y haz exit para parar)
+       screencast list            lista screencasts en \$SCREENCAST_DIR"
+
+    case "$1" in
+        stop) shift; cmd_screencast_stop "$@"; return ;;
+        list) shift; cmd_screencast_list "$@"; return ;;
+    esac
+
+    ensure_inside_session
+    command -v asciinema >/dev/null 2>&1 \
+        || die "asciinema no instalado. Añádelo a tu sistema antes de usar screencast."
+
+    local name="$1"; shift
+    local theme="monokai"
+    local font_size="10"
+    local make_gif=1
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --theme)     theme="$2"; shift 2 ;;
+            --font-size) font_size="$2"; shift 2 ;;
+            --no-gif)    make_gif=0; shift ;;
+            *) die "opción desconocida: $1" ;;
+        esac
+    done
+
+    mkdir -p "$SCREENCAST_DIR"
+    local cast gif pidfile
+    cast="$(_screencast_cast "$name")"
+    gif="$(_screencast_gif "$name")"
+    pidfile="$(_screencast_pidfile "$name")"
+
+    local wrapper
+    wrapper="asciinema rec '$cast' --idle-time-limit 2 --title '$name' --overwrite"
+    if [[ $make_gif -eq 1 ]] && command -v agg >/dev/null 2>&1; then
+        wrapper+=" && printf '\\n\\033[1;36m> Generando GIF (agg)...\\033[0m\\n'"
+        wrapper+=" && agg '$cast' '$gif' --font-size $font_size --theme $theme"
+        wrapper+=" && printf '\\033[1;32m+ GIF listo: %s\\033[0m\\n' '$gif'"
+    else
+        wrapper+=" && printf '\\033[1;32m+ Cast listo: %s\\033[0m\\n' '$cast'"
+    fi
+    wrapper+="; rm -f '$pidfile'"
+    wrapper+="; printf '\\nPresiona Enter para cerrar el pane...'; read -r _"
+
+    log "Abriendo pane de grabación: $name"
+    log "  cast: $cast"
+    [[ $make_gif -eq 1 ]] && log "  gif:  $gif"
+
+    {
+        printf 'name=%s\n' "$name"
+        printf 'cast=%s\n' "$cast"
+        printf 'gif=%s\n' "$gif"
+        printf 'started=%s\n' "$(date -Iseconds)"
+        printf 'theme=%s\n' "$theme"
+    } > "$pidfile"
+
+    zellij run -f --pinned \
+        --width "90%" --height "85%" \
+        --name "rec: $name" \
+        -- bash -c "$wrapper"
+
+    log "Pane lanzado. Para terminar: 'exit' (o Ctrl+D) dentro del pane."
+}
+
+cmd_screencast_stop() {
+    [[ $# -eq 1 ]] || die "uso: screencast stop <name>"
+    local pidfile
+    pidfile="$(_screencast_pidfile "$1")"
+    [[ -f "$pidfile" ]] || die "no hay screencast activo: $1"
+    log "Para parar la grabación, entra al pane 'rec: $1' y haz exit."
+    log "(metadata seguirá en $pidfile hasta entonces)"
+}
+
+cmd_screencast_list() {
+    [[ -d "$SCREENCAST_DIR" ]] || { log "sin screencasts en $SCREENCAST_DIR"; return; }
+    local found=0 f
+    for f in "$SCREENCAST_DIR"/*.cast; do
+        [[ -f "$f" ]] || continue
+        local name size gif_marker
+        name="$(basename "$f" .cast)"
+        size="$(du -h "$f" | cut -f1)"
+        gif_marker="-"
+        [[ -f "$(_screencast_gif "$name")" ]] && \
+            gif_marker="✓ $(du -h "$(_screencast_gif "$name")" | cut -f1)"
+        printf '%-30s  cast=%s  gif=%s\n' "$name" "$size" "$gif_marker"
+        found=$((found+1))
+    done
+    [[ "$found" -eq 0 ]] && log "sin screencasts"
+}
+
 
 cmd_snapshot() {
     local out="${1:-$LAYOUT_FILE}"
@@ -733,7 +841,7 @@ _zellij_pro() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    cmds="run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test --version -v"
+    cmds="run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record screencast snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test --version -v"
     if [[ "$COMP_CWORD" -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
         return
@@ -750,7 +858,7 @@ BASH
         fish)
             cat <<'FISH'
 complete -c zellij-pro -f
-set -l cmds run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test
+set -l cmds run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record screencast snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test
 complete -c zellij-pro -n "not __fish_seen_subcommand_from $cmds" -a "$cmds"
 complete -c zellij-pro -n "__fish_seen_subcommand_from plugin" -a "about compact-bar configuration filepicker plugin-manager session-manager status-bar strider tab-bar welcome-screen"
 complete -c zellij-pro -n "__fish_seen_subcommand_from completion" -a "bash fish zsh"
@@ -762,7 +870,7 @@ FISH
 #compdef zellij-pro
 _zellij_pro() {
     local -a cmds plugins
-    cmds=(run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test)
+    cmds=(run-blocking floating pinned scratchpad in-place edit-here scratch tail-file tab-for send-to broadcast zoom kill-pane notify record screencast snapshot save-layout load-layout share stream list-panes list-tabs sessions grep-panes plugin reset-to-layout help completion self-test)
     plugins=(about compact-bar configuration filepicker plugin-manager session-manager status-bar strider tab-bar welcome-screen)
     if (( CURRENT == 2 )); then
         _describe 'subcomando' cmds
@@ -873,6 +981,7 @@ main() {
         kill-pane)             cmd_kill_pane "$@" ;;
         notify)                cmd_notify "$@" ;;
         record)                cmd_record "$@" ;;
+        screencast)            cmd_screencast "$@" ;;
         snapshot)              cmd_snapshot "$@" ;;
         save-layout)           cmd_save_layout "$@" ;;
         load-layout)           cmd_load_layout "$@" ;;

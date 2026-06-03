@@ -4,6 +4,28 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-06-04
+
+### Added
+- **`screencast <name>`** — abre pane flotante 90%×85% pinned con
+  `asciinema rec` dentro. Cuando haces `exit` en el pane, cierra el
+  cast y genera GIF con `agg` automáticamente. Pensado para grabar
+  demos rápidas embebibles en posts/READMEs.
+  - `--theme T` — default `monokai`. Acepta presets de `agg`:
+    `dracula`, `nord`, `gruvbox-dark`, etc.
+  - `--font-size N` — default `10`. Ajusta legibilidad vs tamaño del
+    GIF resultante.
+  - `--no-gif` — solo `.cast`, sin pasar `agg`.
+- **`screencast stop <name>`** — limpia el pidfile (la grabación se
+  para haciendo `exit` dentro del pane).
+- **`screencast list`** — lista screencasts en `$SCREENCAST_DIR`
+  (default `~/screencasts/`).
+- **`$ZELLIJ_PRO_SCREENCAST_DIR`** — override del directorio.
+
+### Dependencies
+- `asciinema` y `agg` son **opcionales** (solo necesarias para
+  `screencast`). El subcomando avisa claro si faltan.
+
 ## [0.3.1] - 2026-05-24
 
 ### Added
@@ -58,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `edit-here`, `tab-for`, `send-to`, `snapshot`, `share`, `stream`,
   `list-panes`, `list-tabs`, `sessions`, `plugin`, `reset-to-layout`.
 
+[0.4.0]: https://github.com/pascualmg/zellij-pro/releases/tag/v0.4.0
 [0.3.1]: https://github.com/pascualmg/zellij-pro/releases/tag/v0.3.1
 [0.3.0]: https://github.com/pascualmg/zellij-pro/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pascualmg/zellij-pro/releases/tag/v0.2.0
